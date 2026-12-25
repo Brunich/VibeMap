@@ -341,7 +341,7 @@ export function analyze(input: ProjectFile[], projectName = 'proyecto'): Project
     const lines = src.split('\n');
     const bodies = f.defs.map((d, i) => {
       const next = f.defs.slice(i + 1).find(o => o.kind !== 'método' || d.kind === 'método' || d.kind === 'clase');
-      return lines.slice(d.line, next ? next.line - 1 : lines.length).join('\n');
+      return lines.slice(d.line - 1, next ? next.line - 1 : lines.length).join('\n');
     });
     const inDef = new Array(lines.length).fill(false);
     f.defs.forEach((d, k) => { for (let i = d.line - 1; i < (f.defs[k + 1]?.line ?? lines.length + 1) - 1; i++) inDef[i] = true; });
@@ -452,21 +452,90 @@ function findAlerts(infos: FileInfo[], entries: string[], byPath: Map<string, Fi
 }
 
 /** Frase corta que explica el papel de un archivo con datos del propio código. */
+/** Primera ruta de dependencias desde la entrada, sin asumir un orden de ejecución. */
+export function routeTo(path: string, project: Project): string[] {
+  if (!project.byPath.has(path)) return [];
+  const next = new Map<string,string>([[path,'']]);
+  const queue = [path];
+  const entries = new Set(project.entries);
+  for (const p of queue) {
+    if (entries.has(p)) {
+      const route: string[] = [];
+      for (let step = p; step; step = next.get(step)!) route.push(step);
+      return route;
+    }
+    for (const parent of project.byPath.get(p)!.importedBy) {
+      if (!next.has(parent)) { next.set(parent, p); queue.push(parent); }
+    }
+  }
+  return [];
+}
+
+function shortList(items: string[], max = 2) {
+  return items.slice(0, max).join(', ') + (items.length > max ? '…' : '');
+}
+
+/** Diferencia una referencia entre módulos de una llamada encontrada en el código. */
+export function edgeDetail(from: FileInfo, to: FileInfo): string {
+  const names = from.uses[to.path] ?? [];
+  const called = to.defs.filter(d => d.calledFrom.some(c => c === from.name || c.startsWith(from.name + ' · ')));
+  const used = called.find(d => d.name===names[0]) ?? called[0];
+  if (to.lang === 'css') return 'Carga la hoja de estilos';
+  if (from.lang === 'html') return 'Enlaza el recurso desde la página';
+  if (used) {
+    const verb = used.kind === 'componente' ? 'Usa el componente' : used.kind === 'clase' ? 'Usa la clase' : 'Llama a';
+    return verb + ' ' + used.name;
+  }
+  if (names.length) return 'Importa ' + shortList(names);
+  if (to.lang === 'json') return 'Carga datos en formato JSON';
+  if (from.lang === 'gd') return 'Referencia este script';
+  return 'Incluye el módulo';
+}
+
+export function fileHint(f: FileInfo, project: Project): string {
+  const deps = f.imports.map(p => project.byPath.get(p)!);
+  const client = project.byPath.get(f.importedBy[0]);
+  if (f.lang === 'html' && deps.length) return 'Carga ' + shortList(deps.map(d => d.name));
+  if (f.lang === 'css') return client ? 'Estilos que carga ' + client.name : 'Reglas de presentación';
+  if (f.role === 'pruebas' && deps.length) return 'Prueba ' + shortList(deps.map(d => d.name));
+  const main = [...f.defs].sort((a,b) => Number(b.exported) - Number(a.exported) || b.calledFrom.length - a.calledFrom.length)[0];
+  if (f.role === 'entrada') {
+    const component = deps.find(d => d.defs.some(s => s.kind === 'componente'));
+    if (component) return edgeDetail(f,component) + ' de ' + component.name;
+    if (deps.length) return 'Carga ' + shortList(deps.map(d => d.name));
+  }
+  if (main?.kind === 'componente') {
+    const children = f.defs.filter(d=>d.kind==='componente' && d.name!==main.name && main.calls.includes(d.name));
+    if (children.length) return main.name + ' muestra ' + shortList(children.map(d => d.name));
+  }
+  if (client) {
+    const calls = client.defs.flatMap(d => d.calls.filter(c => c.startsWith(f.name + ' · ')).map(c=>({source:d.name,target:c.slice(f.name.length + 3)})));
+    const first = calls.find(c=>c.target === main?.name) ?? calls[0];
+    if (first) {
+      const entity=f.defs.find(d=>d.name===first.target);
+      if (entity?.kind==='componente') return first.source + ' muestra ' + first.target;
+      if (entity?.kind==='función') return first.source + ' llama a ' + first.target;
+    }
+  }
+  if (client && client.uses[f.path]?.length) return client.name + ' importa ' + shortList(client.uses[f.path]);
+  if (main) {
+    if (main.calls.length) return main.name + ' usa ' + shortList(main.calls);
+    return (main.exported ? 'Exporta ' : 'Define ') + shortList(f.defs.filter(d => d.exported === main.exported).map(d => d.name));
+  }
+  if (deps.length) return 'Enlaza ' + shortList(deps.map(d => d.name));
+  if (client) return 'Recurso de ' + client.name;
+  if (f.external.length) return 'Importa ' + shortList(f.external);
+  if (f.lang === 'md') return 'Documentación del proyecto';
+  if (f.name==='package.json') return 'Manifiesto de paquetes y scripts';
+  if (f.role === 'config') return 'Configuración del proyecto';
+  return 'Sin conexiones locales detectadas';
+}
+
 export function describe(f: FileInfo, project: Project): string {
-  const roleText: Record<Role, string> = {
-    entrada: 'Es donde arranca el proyecto',
-    interfaz: 'Dibuja parte de la interfaz',
-    logica: 'Guarda lógica del proyecto',
-    datos: 'Mueve datos: lee, guarda o pide a un servidor',
-    estilos: 'Define estilos',
-    config: 'Configura el proyecto',
-    pruebas: 'Prueba el código',
-  };
-  const parts = [roleText[f.role]];
-  const main = [...f.defs].sort((a, b) => b.calledFrom.length - a.calledFrom.length).filter(d => d.kind !== 'método').slice(0, 2).map(d => d.name);
-  if (main.length) parts.push(`sobre todo con ${main.join(' y ')}`);
-  let s = parts.join(', ') + '.';
-  if (f.importedBy.length) s += ` Lo usan ${f.importedBy.length} archivo${f.importedBy.length > 1 ? 's' : ''}.`;
-  if (project.entries[0] === f.path) s += ' Todo el recorrido empieza aquí.';
-  return s;
+  const sentences = [fileHint(f,project)];
+  const deps = f.imports.map(p => project.byPath.get(p)!);
+  const clients = f.importedBy.map(p => project.byPath.get(p)!.name);
+  if (clients.length && !sentences[0].includes(clients[0])) sentences.push('Recibe referencias de ' + shortList(clients,3));
+  if (deps.length && !sentences[0].includes(deps[0].name)) sentences.push('Depende de ' + shortList(deps.map(d => d.name),3));
+  return sentences.map(sentence => sentence.endsWith('…') ? sentence : sentence + '.').join(' ');
 }

@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { analyze, stripCommonRoot, keepFile } from '../src/analyze.ts';
+import { analyze, stripCommonRoot, keepFile, fileHint, edgeDetail, routeTo } from '../src/analyze.ts';
 import { rpgSample } from '../src/sample-rpg.ts';
 
 test('Godot: la escena principal marca la entrada y class_name conecta archivos', () => {
@@ -67,4 +67,18 @@ test('filtros al subir una carpeta', () => {
   const r = stripCommonRoot([{ path: 'mi-app/src/a.ts', content: '' }, { path: 'mi-app/b.ts', content: '' }]);
   assert.equal(r.name, 'mi-app');
   assert.equal(r.files[0].path, 'src/a.ts');
+});
+
+test('Ruta desde la entrada y explicación verificable de una llamada en una línea', () => {
+  const p = analyze([
+    { path: 'main.tsx', content: "import App from './App';\ncreateRoot(root).render(<App />);" },
+    { path: 'App.tsx', content: "import { total } from './prices';\nexport default function App(){ return <div>{total()}</div> }" },
+    { path: 'prices.ts', content: "export function total(){return 10}" },
+    { path: 'orphan.ts', content: "export function idle(){return 0}" },
+  ]);
+  const file = p.byPath.get('prices.ts')!;
+  assert.deepEqual(routeTo(file.path,p),['main.tsx','App.tsx','prices.ts']);
+  assert.deepEqual(routeTo('orphan.ts',p),[]);
+  assert.match(fileHint(file,p),/App llama a total/);
+  assert.equal(edgeDetail(p.byPath.get('App.tsx')!,file),'Llama a total');
 });

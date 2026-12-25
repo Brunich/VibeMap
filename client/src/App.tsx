@@ -1,5 +1,5 @@
 import { useCallback, useMemo, useRef, useState, type DragEvent } from 'react';
-import { analyze, flowFrom, isCode, keepFile, langOf, stripCommonRoot, MAX_FILES, ROLE_ORDER, type Alert, type Project, type ProjectFile, type Role } from './analyze';
+import { analyze, edgeDetail, fileHint, flowFrom, isCode, keepFile, langOf, stripCommonRoot, MAX_FILES, ROLE_ORDER, type Alert, type Project, type ProjectFile, type Role } from './analyze';
 import MindMap, { type Branch } from './MindMap';
 import FileView from './FileView';
 import { LANG, ROLE, plural } from './roles';
@@ -18,7 +18,7 @@ async function readFile(file: File, path: string): Promise<ProjectFile | null> {
 
 async function readEntry(entry: FileSystemEntry, out: Promise<ProjectFile | null>[], counter: { seen: number }): Promise<void> {
   const path = entry.fullPath.replace(/^\//, '');
-  if (!keepFile(entry.isDirectory ? path + '/x.ts' : path, 0) && entry.isDirectory) return;
+  if (!keepFile(entry.isDirectory ? path + '/x.ts' : path, 0)) return;
   if (entry.isFile) {
     counter.seen++;
     if (out.length >= MAX_FILES) return;
@@ -44,21 +44,19 @@ function Overview({ project, onOpen }: { project: Project; onOpen: (p: string) =
   const branches: Branch[] = useMemo(() => {
     const byRole = new Map<Role, typeof project.files>();
     for (const f of project.files) {
-      if (f.role === 'config' && !isCode(f)) continue;
       byRole.set(f.role, [...(byRole.get(f.role) ?? []), f]);
     }
     return ROLE_ORDER.filter(r => byRole.has(r)).map(r => {
       const list = [...byRole.get(r)!].sort((a, b) => (b.importedBy.length * 3 + b.defs.length) - (a.importedBy.length * 3 + a.defs.length) || b.lines - a.lines);
-      const leaves = list.slice(0, 3).map(f => ({
-        text: `${f.name}${f.importedBy.length ? ` · usado por ${f.importedBy.length}` : f.defs.length ? ` · ${plural(f.defs.length, 'función', 'funciones')}` : ''}`,
+      const leaves = list.map(f => ({
+        text: f.name, detail: fileHint(f, project),
         onClick: () => onOpen(f.path),
       }));
-      if (list.length > 3) leaves.push({ text: `+${list.length - 3} más`, onClick: () => onOpen(list[3].path) });
       return { id: r, label: ROLE[r].label, sub: plural(list.length, 'archivo', 'archivos'), color: ROLE[r].color, leaves, onClick: () => onOpen(list[0].path) };
     });
   }, [project, onOpen]);
   const t = project.totals;
-  return <MindMap width={1180} title={project.name} meta={`${plural(t.files, 'archivo', 'archivos')} · ${plural(t.lines, 'línea', 'líneas')}`} branches={branches} runKey={project.name + t.files}
+  return <MindMap title={project.name} meta={`${plural(t.files, 'archivo', 'archivos')} · ${plural(t.lines, 'línea', 'líneas')}`} branches={branches} runKey={project.name + t.files}
     label={`Mapa de ${project.name}: ${branches.map(b => `${b.label}, ${b.sub}`).join('; ')}`} />;
 }
 
@@ -79,13 +77,13 @@ function Flow({ project, onOpen }: { project: Project; onOpen: (p: string) => vo
         <button className="flow-card" onClick={() => onOpen(s.path)}>
           <span className="flow-top"><strong>{f.name}</strong><small>{ROLE[f.role].label}</small></span>
           <span className="flow-why">{from
-            ? <>{from.name} lo carga{s.names.length ? <> para usar <code>{s.names.join(', ')}</code></> : null}.</>
-            : <>Aquí arranca el proyecto.</>}</span>
+            ? <><code>{from.name}</code> · {edgeDetail(from,f)}</>
+            : <>Entrada · {fileHint(f,project)}</>}</span>
           {main.length > 0 && <span className="flow-defs">{main.map(d => <code key={d.name}>{d.name}</code>)}</span>}
         </button>
       </li>;
     })}</ol>
-    {steps.length < project.files.filter(isCode).length && <p className="flow-note">El recorrido sigue los imports desde la entrada; los archivos que nadie carga desde aquí están en Archivos.</p>}
+    {steps.length < project.files.filter(isCode).length && <p className="flow-note">Aquí se muestran los primeros pasos del recorrido. La lista completa está en Archivos.</p>}
   </div>;
 }
 
@@ -109,7 +107,7 @@ function Files({ project, sources, selected, onOpen }: { project: Project; sourc
         </li>)}</ul>
       </div>)}{!groups.length && <p className="empty">Nada coincide con «{q}».</p>}</div>
     </nav>
-    {selected && <FileView project={project} path={selected} source={sources.get(selected) ?? ''} onOpen={onOpen} />}
+    {selected && <FileView key={selected} project={project} path={selected} source={sources.get(selected) ?? ''} onOpen={onOpen} />}
   </div>;
 }
 
@@ -139,14 +137,19 @@ export default function App() {
   const [error, setError] = useState('');
   const [drag, setDrag] = useState(false);
   const input = useRef<HTMLInputElement>(null);
+  const individual = useRef<HTMLInputElement>(null);
   const top = useRef<HTMLDivElement>(null);
 
   const show = useCallback((d: Loaded) => {
     setData(d); setTab('mapa'); setError('');
     setSelected(d.project.entries[0] ?? d.project.files.find(isCode)?.path ?? d.project.files[0]?.path ?? '');
-    requestAnimationFrame(() => top.current?.scrollIntoView({ behavior: 'smooth', block: 'start' }));
+    requestAnimationFrame(() => top.current?.scrollIntoView({ block: 'start' }));
   }, []);
-  const open = useCallback((p: string) => { setSelected(p); setTab('archivos'); requestAnimationFrame(() => top.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })); }, []);
+  const open = useCallback((p: string) => {
+    setSelected(p);
+    setTab('archivos');
+    requestAnimationFrame(() => top.current?.querySelector('.fv')?.scrollIntoView({ block: 'start' }));
+  }, []);
 
   async function finish(files: ProjectFile[], seen: number) {
     if (!files.some(f => isCode({ lang: langOf(f.path) }))) { setError('No encontré código que pueda leer. VibeMap entiende TypeScript, JavaScript, Python y GDScript.'); return; }
@@ -157,14 +160,24 @@ export default function App() {
     setBusy(true); setError('');
     try {
       const all = [...list];
-      const read = await Promise.all(all.slice(0, MAX_FILES * 4).map(f => readFile(f, (f.webkitRelativePath || f.name)).catch(() => null)));
-      await finish(read.filter((f): f is ProjectFile => !!f).slice(0, MAX_FILES), all.length);
-    } finally { setBusy(false); if (input.current) input.current.value = ''; }
+      const candidates = all.filter(f => keepFile(f.webkitRelativePath || f.name, f.size));
+      const files: ProjectFile[] = [];
+      for (let i = 0; i < candidates.length && files.length < MAX_FILES; i += 32) {
+        const batch = candidates.slice(i, i + Math.min(32, MAX_FILES - files.length));
+        const read = await Promise.all(batch.map(f => readFile(f, f.webkitRelativePath || f.name).catch(() => null)));
+        files.push(...read.filter((f): f is ProjectFile => !!f));
+      }
+      await finish(files, all.length);
+    } finally { setBusy(false); if (input.current) input.current.value = ''; if (individual.current) individual.current.value = ''; }
   }
   async function onDrop(e: DragEvent) {
     e.preventDefault(); setDrag(false);
     const items = [...e.dataTransfer.items].map(i => i.webkitGetAsEntry()).filter((x): x is FileSystemEntry => !!x);
-    if (!items.length) return;
+    if (busy) return;
+    if (!items.length) {
+      setError('El navegador no pudo abrir lo que soltaste. Selecciona los archivos con los botones.');
+      return;
+    }
     setBusy(true); setError('');
     try {
       const out: Promise<ProjectFile | null>[] = [];
@@ -178,7 +191,7 @@ export default function App() {
   return <div className="app">
     <header className="top">
       <div className="wrap top-inner">
-        <a className="brand" href="/" onClick={e => { e.preventDefault(); setData(null); }}><span className="brand-mark" aria-hidden="true"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3.2" /><circle cx="4.5" cy="6" r="2" /><circle cx="19.5" cy="6" r="2" /><circle cx="4.5" cy="18" r="2" /><circle cx="19.5" cy="18" r="2" /><path d="M9.3 10.4 6.2 7.3M14.7 10.4l3.1-3.1M9.3 13.6l-3.1 3.1M14.7 13.6l3.1 3.1" /></svg></span>VibeMap</a>
+        <a className="brand" href="./" onClick={e => { e.preventDefault(); setData(null); }}><span className="brand-mark" aria-hidden="true"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3.2" /><circle cx="4.5" cy="6" r="2" /><circle cx="19.5" cy="6" r="2" /><circle cx="4.5" cy="18" r="2" /><circle cx="19.5" cy="18" r="2" /><path d="M9.3 10.4 6.2 7.3M14.7 10.4l3.1-3.1M9.3 13.6l-3.1 3.1M14.7 13.6l3.1 3.1" /></svg></span>VibeMap</a>
         <p className="top-note">Tu código no sale de tu navegador</p>
         <a className="top-link" href="https://github.com/Brunich/VibeMap">Código</a>
       </div>
@@ -186,21 +199,24 @@ export default function App() {
 
     {!data && <main className="wrap hero">
       <div className="hero-copy">
-        <p className="kicker">Mapa mental de código</p>
-        <h1>Entiende un proyecto <em>antes</em> de leerlo.</h1>
-        <p className="lead">Suelta la carpeta de un proyecto y VibeMap te dice dónde arranca, qué archivo usa a cuál, qué funciones define cada uno y qué está sobrando.</p>
+        <p className="kicker">Explorador de código</p>
+        <h1>Explora tu <em>código.</em></h1>
+        <p className="lead">Ubica el punto de entrada, sigue las llamadas entre funciones y encuentra dependencias que conviene revisar.</p>
         <ul className="langs">{['TypeScript', 'JavaScript', 'React', 'Python', 'GDScript · Godot'].map(l => <li key={l}>{l}</li>)}</ul>
       </div>
       <div className={`drop${drag ? ' is-drag' : ''}${busy ? ' is-busy' : ''}`} onDragOver={e => { e.preventDefault(); setDrag(true); }} onDragLeave={() => setDrag(false)} onDrop={onDrop}>
         <svg className="drop-icon" viewBox="0 0 48 48" aria-hidden="true"><path d="M6 14a4 4 0 0 1 4-4h9l4 5h15a4 4 0 0 1 4 4v17a4 4 0 0 1-4 4H10a4 4 0 0 1-4-4Z" /><path d="M24 33V21m-5 5 5-5 5 5" /></svg>
-        <p className="drop-title">{busy ? 'Leyendo el proyecto…' : 'Arrastra aquí la carpeta de tu proyecto'}</p>
-        <p className="drop-sub">Se ignoran node_modules, builds e imágenes. Hasta {MAX_FILES.toLocaleString('es-MX')} archivos.</p>
-        <button className="btn" onClick={() => input.current?.click()} disabled={busy}>Elegir carpeta</button>
+        <p className="drop-title">{busy ? 'Leyendo el proyecto…' : 'Abre tu código en VibeMap'}</p>
+        <p className="drop-sub">Arrastra una carpeta o elige hasta {MAX_FILES.toLocaleString('es-MX')} archivos. El análisis se hace en tu dispositivo.</p>
+        <div className="pickers"><button className="btn" onClick={() => input.current?.click()} disabled={busy}>Elegir carpeta</button>
+          <button className="btn-ghost" onClick={() => individual.current?.click()} disabled={busy}>Elegir archivos</button>
+        </div>
+        <input ref={individual} type="file" hidden multiple onChange={e => fromInput(e.target.files)} />
         <input ref={input} type="file" hidden multiple {...{ webkitdirectory: '', directory: '' }} onChange={e => fromInput(e.target.files)} />
         {error && <p className="drop-error" role="alert">{error}</p>}
         <div className="samples"><span>O prueba con</span>
-          <button onClick={() => show(load(vibemapSample, 'VibeMap'))}>El código de VibeMap</button>
-          <button onClick={() => show(load(rpgSample, 'Mini RPG · Godot'))}>Un RPG en Godot</button>
+          <button disabled={busy} onClick={() => show(load(vibemapSample, 'VibeMap'))}>El código de VibeMap</button>
+          <button disabled={busy} onClick={() => show(load(rpgSample, 'Mini RPG · Godot'))}>Un RPG en Godot</button>
         </div>
       </div>
       <ol className="how">
@@ -225,7 +241,7 @@ export default function App() {
         </dl>
         <button className="btn-ghost" onClick={() => setData(null)}>Otro proyecto</button>
       </section>
-      {data.skipped > 0 && <p className="note">Leí {plural(p.totals.files, 'archivo', 'archivos')}; omití {plural(data.skipped, 'otro', 'otros')} (imágenes, builds o dependencias).</p>}
+      {data.skipped > 0 && <p className="note">Leí {plural(p.totals.files, 'archivo', 'archivos')}. Omití {plural(data.skipped, 'otro', 'otros')} (por formato, tamaño, límite o exclusión).</p>}
 
       <div className="tabs" role="tablist" aria-label="Vistas">
         {([['mapa', 'Mapa'], ['recorrido', 'Recorrido'], ['archivos', 'Archivos'], ['alertas', 'Alertas']] as [Tab, string][]).map(([k, label]) =>
@@ -234,12 +250,12 @@ export default function App() {
 
       <div className="panel" role="tabpanel">
         {tab === 'mapa' && <>
-          <p className="panel-lead">Cada rama es un tipo de archivo. Toca un archivo para ver su mapa.</p>
+          <p className="panel-lead">Cada rama agrupa archivos por su función. Abre un archivo para seguir la ruta desde la entrada y explicar sus bloques paso a paso.</p>
           <Overview project={p} onOpen={open} />
           <ul className="legend">{ROLE_ORDER.filter(r => p.files.some(f => f.role === r)).map(r => <li key={r}><i style={{ background: ROLE[r].color }} />{ROLE[r].label} <span>· {ROLE[r].hint}</span></li>)}</ul>
         </>}
         {tab === 'recorrido' && <>
-          <p className="panel-lead">Lo que se carga, en orden, desde {p.entries[0] ? <code>{p.byPath.get(p.entries[0])!.name}</code> : 'la entrada'}.</p>
+          <p className="panel-lead">Dependencias desde la entrada. El recorrido sigue las referencias del código, sin ejecutar el proyecto.</p>
           <Flow project={p} onOpen={open} />
         </>}
         {tab === 'archivos' && <Files project={p} sources={data.sources} selected={selected} onOpen={open} />}
