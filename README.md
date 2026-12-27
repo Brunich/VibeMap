@@ -60,4 +60,6 @@ npm test        # pruebas del analizador (node:test)
 
 ## Créditos
 
+[Portafolio de Bruno Salas](https://bruno-portfolio-azure.vercel.app)
+
 Idea y primera versión: el equipo del hackathon, en [CharlsMex24/VibeMap_Hackathon](https://github.com/CharlsMex24/VibeMap_Hackathon). Su historial viene completo en este repositorio.
